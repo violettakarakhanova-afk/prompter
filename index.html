@@ -34,6 +34,9 @@ h2{font-family:var(--f-display);font-size:13px;text-transform:uppercase;letter-s
 textarea{width:100%;min-height:42vh;resize:vertical;background:var(--panel);border:1px solid var(--line);border-radius:10px;
   padding:14px;font-family:var(--f-read);font-size:17px;line-height:1.55}
 .row-btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.btn-doc{border-color:var(--accent);color:var(--accent);font-weight:600}
+.docmsg{margin:8px 0 0;padding:8px 12px;border-radius:8px;border:1px solid var(--accent);color:var(--fg);font-size:14px}
+.docmsg.err{border-color:var(--danger)}
 .hint{color:var(--muted);font-size:13px;margin:8px 0 0}
 .hint code{background:var(--panel);border:1px solid var(--line);padding:0 5px;border-radius:4px;color:var(--accent);font-family:var(--f-ui)}
 .btn{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer}
@@ -154,7 +157,7 @@ textarea{width:100%;min-height:42vh;resize:vertical;background:var(--panel);bord
   <div class="wrap">
     <header>
       <h1><span class="tally"></span>Moj prompter</h1>
-      <div class="est"><span id="est"></span><span class="ver">verzija 03.12. (31)</span></div>
+      <div class="est"><span id="est"></span><span class="ver">verzija 03.12. (32)</span></div>
     </header>
 
     <section>
@@ -175,9 +178,13 @@ textarea{width:100%;min-height:42vh;resize:vertical;background:var(--panel);bord
       </div>
       <textarea id="script" spellcheck="false" aria-label="Tekst za čitanje"></textarea>
       <div class="row-btns">
+        <label class="btn btn-doc" for="docx">+ Dodaj iz Worda</label>
+        <input type="file" id="docx" accept=".docx,.txt,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" multiple hidden>
         <button class="btn" id="clear" type="button">Obriši tekst</button>
         <button class="btn" id="sample" type="button">Vrati primjer</button>
       </div>
+      <p class="docmsg" id="docmsg" hidden></p>
+      <p class="hint">„Dodaj iz Worda“: odaberi jedan ili više Word dokumenata (.docx) i svaki postane novi tekst u ovoj mapi, s podebljanim i praznim redovima kao u Wordu.</p>
       <p class="hint">Svaki red = nova rečenica. Red koji počinje s <code>## </code> je oznaka dijela (npr. <code>## HOOK</code>) – na prompteru je crta s natpisom, ne čita se. Riječi u zvjezdicama <code>*ovako*</code> su podebljane. Napomene u uglatim zagradama <code>[pauza]</code> su manje i u drugoj boji. Tekst se sam sprema na ovom mobitelu.</p>
     </section>
 
@@ -470,6 +477,86 @@ function updateEst(){
 ta.addEventListener('input', () => { curT().body = ta.value; updateEst(); saveLib(); });
 $('clear').addEventListener('click', () => { ta.value = ''; curT().body = ''; saveLib(true); updateEst(); ta.focus(); });
 $('sample').addEventListener('click', () => { ta.value = SAMPLE; curT().body = SAMPLE; saveLib(true); updateEst(); });
+
+/* ---------- Dodaj iz Worda (.docx) — sve se čita na mobitelu, ništa se ne šalje nikamo ---------- */
+async function zipEntry(buf, want){
+  const v = new DataView(buf), u8 = new Uint8Array(buf);
+  let e = -1; for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 66000); i--) if (v.getUint32(i, true) === 0x06054b50){ e = i; break; }
+  if (e < 0) throw new Error('nije zip');
+  let p = v.getUint32(e + 16, true); const n = v.getUint16(e + 10, true);
+  for (let k = 0; k < n; k++){
+    if (v.getUint32(p, true) !== 0x02014b50) break;
+    const method = v.getUint16(p + 10, true), csize = v.getUint32(p + 20, true);
+    const nl = v.getUint16(p + 28, true), xl = v.getUint16(p + 30, true), cl = v.getUint16(p + 32, true), lo = v.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl));
+    if (name === want){
+      const start = lo + 30 + v.getUint16(lo + 26, true) + v.getUint16(lo + 28, true), data = u8.subarray(start, start + csize);
+      if (method === 0) return new TextDecoder().decode(data);
+      if (method !== 8) throw new Error('nepoznato sažimanje');
+      if (typeof DecompressionStream === 'undefined') throw new Error('stari preglednik');
+      const out = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return await new Response(out).text();
+    }
+    p += 46 + nl + xl + cl;
+  }
+  throw new Error('nema teksta');
+}
+function docxLines(xml){
+  const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  const body = doc.getElementsByTagNameNS(W, 'body')[0]; if (!body) throw new Error('nema teksta');
+  const on = el => { if (!el) return false; const val = el.getAttributeNS(W, 'val') || el.getAttribute('w:val'); return val == null || !/^(0|false|off)$/i.test(val); };
+  const L = [];
+  [...body.getElementsByTagNameNS(W, 'p')].forEach(par => {
+    const seg = [];
+    [...par.getElementsByTagNameNS(W, 'r')].forEach(r => {
+      const rpr = [...r.children].find(c => c.localName === 'rPr');
+      const b = on(rpr && [...rpr.children].find(c => c.localName === 'b'));
+      let t = '';
+      [...r.children].forEach(c => { if (c.localName === 't') t += c.textContent; else if (c.localName === 'tab' || c.localName === 'br' || c.localName === 'cr') t += ' '; });
+      if (!t) return;
+      const last = seg[seg.length - 1];
+      if (last && last.b === b) last.t += t; else seg.push({t, b});
+    });
+    const plain = seg.map(s => s.t).join('').replace(/\*/g, '').trim();
+    if (!plain){ L.push(''); return; }
+    const allB = seg.every(s => s.b || !s.t.trim());
+    const h = allB && plain.match(/^(\d)\.\s+(.*)$/);
+    if (h){ L.push(/^zaklju/i.test(h[2]) ? '## ZAKLJUČAK' : '## ' + h[1] + ' · ' + h[2]); return; }
+    L.push(seg.map(s => { const t = s.t.replace(/\*/g, ''); if (!s.b || !t.trim()) return t;
+      const m = t.match(/^(\s*)(.*?)(\s*)$/); return m[1] + '*' + m[2] + '*' + m[3]; }).join('').trim());
+  });
+  while (L.length && !L[L.length - 1]) L.pop();
+  while (L.length && !L[0]) L.shift();
+  return L;
+}
+function docName(file, L){
+  const base = file.name.replace(/\.(docx|txt)$/i, ''), num = (base.match(/\d+/) || [])[0];
+  const first = (L.find(l => l && !/^##/.test(l)) || '').replace(/\*/g, '').replace(/[?!.:]+$/, '').trim();
+  if (!num || !first) return base;
+  return num + ' · ' + (first.length > 70 ? first.slice(0, 67).replace(/\s+\S*$/, '') + '…' : first);
+}
+function docMsg(text, err){ const m = $('docmsg'); m.textContent = text; m.classList.toggle('err', !!err); m.hidden = false; clearTimeout(m._t); m._t = setTimeout(() => { m.hidden = true; }, err ? 12000 : 6000); }
+$('docx').addEventListener('change', async e => {
+  const files = [...e.target.files].sort((a, b) => a.name.localeCompare(b.name, 'hr', {numeric:true}));
+  e.target.value = '';
+  if (!files.length) return;
+  const F = curF(), added = [], bad = [];
+  for (const f of files){
+    try{
+      const buf = await f.arrayBuffer();
+      const lines = /\.txt$/i.test(f.name) ? new TextDecoder().decode(buf).replace(/\r/g, '').split('\n').map(l => l.trim()) : docxLines(await zipEntry(buf, 'word/document.xml'));
+      if (!lines.length) throw new Error('prazno');
+      const t = {id:uid(), name:docName(f, lines), body:lines.join('\n')};
+      F.texts.push(t); added.push(t);
+    }catch(err){ bad.push(f.name + (/stari preglednik/.test(err.message) ? ' (preglednik je prestar — ažuriraj Chrome)' : /\.doc$/i.test(f.name) ? ' (stari .doc — u Wordu ga spremi kao .docx)' : '')); }
+  }
+  /* prazni „Tekst 1“ iz nove mape više ne treba */
+  if (added.length) F.texts = F.texts.filter(t => t.body.trim() || added.includes(t));
+  if (added.length){ L.t = added[0].id; saveLib(true); renderLib(); }
+  const ok = added.length ? 'Dodano u mapu „' + (F.name || 'Bez imena') + '“: ' + added.length + (added.length === 1 ? ' tekst' : added.length < 5 ? ' teksta' : ' tekstova') + '.' : '';
+  docMsg(ok + (bad.length ? (ok ? ' ' : '') + 'Ne mogu se otvoriti: ' + bad.join(', ') + '.' : ''), bad.length > 0);
+});
 renderLib();
 
 const THEME = {white:['--st-black','--st-white','--accent'], yellow:['--st-black','--st-yellow','--st-white'], paper:['--st-paper','--st-ink','--st-cue-dark']};
